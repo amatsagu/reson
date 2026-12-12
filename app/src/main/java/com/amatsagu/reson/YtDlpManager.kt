@@ -715,11 +715,12 @@ class YtDlpManager private constructor(private val appContext: Context) {
             Log.i(TAG, "Initializing yt-dlp...")
 
             try {
-                val libSupport = File(appContext.noBackupFilesDir, "youtubedl-android/packages/python/usr/lib/libandroid-support.so")
-                val ytdlpBinary = File(appContext.noBackupFilesDir, "youtubedl-android/ytdlp/yt-dlp")
+                val baseDir = File(appContext.noBackupFilesDir, YoutubeDL.baseName)
+                val libSupport = File(baseDir, "packages/python/usr/lib/libandroid-support.so")
+                val ytdlpBinary = File(baseDir, "${YoutubeDL.ytdlpDirName}/${YoutubeDL.ytdlpBin}")
                 if (!libSupport.exists() || !ytdlpBinary.exists() || libSupport.length() == 0L || ytdlpBinary.length() == 0L) {
                     Log.w(TAG, "Critical runtime dependencies missing from noBackupFilesDir. Wiping and forcing re-extraction...")
-                    File(appContext.noBackupFilesDir, "youtubedl-android").deleteRecursively()
+                    baseDir.deleteRecursively()
                     appContext.getSharedPreferences("youtubedl-android", Context.MODE_PRIVATE).edit().clear().commit()
                     resetYoutubeDLInitialization()
                 }
