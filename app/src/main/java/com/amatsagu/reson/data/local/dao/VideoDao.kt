@@ -66,6 +66,36 @@ class VideoDao {
         }
     }
 
+    fun getExistingVideoIds(db: SQLiteDatabase, videoIds: Collection<String>): Set<String> {
+        if (videoIds.isEmpty()) return emptySet()
+        val found = mutableSetOf<String>()
+        videoIds.distinct().chunked(500).forEach { chunk ->
+            val placeholders = chunk.joinToString(",") { "?" }
+            db.rawQuery("SELECT id FROM videos WHERE id IN ($placeholders)", chunk.toTypedArray()).use { cursor ->
+                while (cursor.moveToNext()) {
+                    found.add(cursor.getString(0))
+                }
+            }
+        }
+        return found
+    }
+
+    fun getLatestReleaseTimestampByChannel(db: SQLiteDatabase): Map<String, Long> {
+        val result = mutableMapOf<String, Long>()
+        db.rawQuery(
+            "SELECT channel_id, MAX(release_timestamp) FROM videos WHERE channel_id != '' GROUP BY channel_id",
+            null
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val channelId = cursor.getString(0)
+                if (!channelId.isNullOrBlank()) {
+                    result[channelId] = cursor.getLong(1)
+                }
+            }
+        }
+        return result
+    }
+
     fun getFeedVideos(db: SQLiteDatabase, limit: Int = 30, offset: Int = 0): List<Video> {
         val safeLimit = limit.coerceIn(1, 500)
         val safeOffset = offset.coerceAtLeast(0)

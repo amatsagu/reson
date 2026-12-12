@@ -7,7 +7,10 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.amatsagu.reson.core.coroutines.ResonDispatchers
+import com.amatsagu.reson.core.network.NetworkMonitor
 import com.amatsagu.reson.core.player.AudioPlayerManager
+import com.amatsagu.reson.data.ChannelRssClient
+import com.amatsagu.reson.data.RssFetchResult
 import com.amatsagu.reson.data.SearchSuggestClient
 import com.amatsagu.reson.data.local.AvatarManager
 import com.amatsagu.reson.data.local.DatabaseManager
@@ -21,15 +24,21 @@ import com.amatsagu.reson.model.Video
 import com.yausername.youtubedl_android.YoutubeDL.UpdateChannel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel as KChannel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlin.random.Random
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import java.io.InputStream
@@ -130,12 +139,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var updateJob: Job? = null
     private var selfRepairJob: Job? = null
     private var syncJob: Job? = null
+    private var postSyncJob: Job? = null
 
+    private val channelRssClient = ChannelRssClient()
     private val userPreferences = UserPreferences.getInstance(application)
     val themeColor: StateFlow<ThemeColor> = userPreferences.themeColor
     val showRecommended: StateFlow<Boolean> = userPreferences.showRecommended
     val language: StateFlow<String> = userPreferences.language
     val totalListeningTimeMs: StateFlow<Long> = userPreferences.totalListeningTimeMs
+
+    private val _channelSyncStatus = MutableStateFlow<ChannelSyncStatus>(ChannelSyncStatus.RssHealthy)
+    val channelSyncStatus: StateFlow<ChannelSyncStatus> = _channelSyncStatus.asStateFlow()
+    val fastSearchStatus: StateFlow<FastSearchStatus> = ytDlpManager.fastSearchStatus
 
     private val _playbackSpeed = MutableStateFlow(1.0f)
     val playbackSpeed: StateFlow<Float> = _playbackSpeed.asStateFlow()
@@ -186,6 +201,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         refreshDatabaseStats()
+        viewModelScope.launch {
+            NetworkMonitor.getInstance(application).transitions.collect {
+                channelRssClient.resetCooldown()
+            }
+        }
+        // Kick off RSS sync immediately without waiting for yt-dlp init/update.
+        syncFollowedChannels(force = false)
         viewModelScope.launch(ResonDispatchers.Database) {
             databaseManager.syncDownloadedState()
             databaseManager.deleteShortVideos()
@@ -660,7 +682,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_uiState.value.isFeedRefreshing) return
         viewModelScope.launch {
             _uiState.update { it.copy(isFeedRefreshing = true) }
-            replenishDiscoveryFeedIfNeeded(force = true)
+            if (showRecommended.value) {
+                replenishDiscoveryFeedIfNeeded(force = true)
+            }
             val continueIds = _uiState.value.continueVideos.map { it.id }.toSet()
             val historyIds = _uiState.value.historyVideos.map { it.id }.toSet()
             val freshFeed = databaseManager.getFeedVideos(
@@ -984,69 +1008,121 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (channels.isEmpty()) return@launch
 
             val now = System.currentTimeMillis()
-            val ttlMillis = 15 * 60 * 1000L
+            val latestByChannel = databaseManager.getLatestReleaseTimestampByChannel()
 
             val channelsToSync = if (force) {
                 channels
             } else {
-                channels.filter { (now - it.lastSyncAt) > ttlMillis }
+                channels.filter { ch ->
+                    val ttlMillis = ChannelRssClient.computeAdaptiveSyncTtlMs(
+                        latestReleaseTimestampSec = latestByChannel[ch.id] ?: 0L,
+                        nowMs = now,
+                        rssFailCount = ch.rssFailCount,
+                    )
+                    (now - ch.lastSyncAt) > ttlMillis
+                }
             }
 
             if (channelsToSync.isEmpty()) {
-                addLog("All ${channels.size} followed channels are fresh within TTL (15m). Skipping network sync.")
+                addLog("All ${channels.size} followed channels are fresh within adaptive TTL. Skipping network sync.")
                 return@launch
             }
 
             _uiState.update { it.copy(isSyncingChannels = true) }
-            addLog("Checking updates for ${channelsToSync.size} followed channels via yt-dlp...")
+            val syncStartMs = android.os.SystemClock.elapsedRealtime()
+            addLog("Checking updates for ${channelsToSync.size}/${channels.size} followed channels (RSS-first)...")
 
             databaseManager.deleteShortVideos()
 
-            withContext(ResonDispatchers.Network) {
-                for (ch in channelsToSync) {
-                    if (!isActive) break
+            val channelsNeedingEnrichment = mutableListOf<Pair<Channel, List<Video>>>()
+            val channelsNeedingYtDlpFallback = mutableListOf<Channel>()
+            var notModifiedCount = 0
+            var newVideosFound = 0
+            var rateLimitedCount = 0
 
-                    val ytResult = ytDlpManager.fetchChannelVideos(
-                        channelId = ch.id,
-                        handle = ch.handle,
-                        channelTitle = ch.title,
-                        maxResults = 20,
-                        priority = TaskPriority.BACKGROUND,
-                        onAvatarExtracted = { avatarUrl ->
-                            if (ch.avatarBase64.isBlank()) {
-                                viewModelScope.launch {
-                                    val base64 = AvatarManager.downloadAvatarAsBase64(avatarUrl)
-                                    if (!base64.isNullOrBlank()) {
-                                        databaseManager.updateChannelAvatarUrlAndBase64(ch.id, avatarUrl, base64)
-                                    }
-                                }
+            // Tier 1: fast parallel Atom RSS check across 8 lightweight HTTP workers.
+            val rssSemaphore = Semaphore(8)
+            val rssOutcomes = withContext(ResonDispatchers.Rss) {
+                coroutineScope {
+                    channelsToSync.map { ch ->
+                        async {
+                            rssSemaphore.withPermit {
+                                if (!isActive) return@withPermit null
+                                delay(Random.nextLong(15L, 45L))
+                                ch to channelRssClient.fetchLatestVideos(ch, forceRetryRss = force)
                             }
                         }
-                    )
-                    if (ytResult is Result.Success && ytResult.data.isNotEmpty()) {
-                        databaseManager.upsertVideos(ytResult.data, defaultChannelId = ch.id)
+                    }.awaitAll().filterNotNull()
+                }
+            }
+
+            for ((ch, rssResult) in rssOutcomes) {
+                val syncTime = System.currentTimeMillis()
+                when (rssResult) {
+                    is RssFetchResult.NotModified -> {
+                        notModifiedCount++
+                        databaseManager.updateChannelRssState(
+                            channelId = ch.id,
+                            etag = rssResult.etag,
+                            lastModified = rssResult.lastModified,
+                            source = rssResult.source,
+                            failCount = 0,
+                            lastSyncAt = syncTime,
+                        )
                     }
-                    databaseManager.updateChannelLastSyncTime(ch.id, System.currentTimeMillis())
-
-                    if (ch.avatarBase64.isBlank()) {
-                        val currentCh = databaseManager.getFollowedChannels().find { it.id == ch.id }
-                        if (currentCh == null || currentCh.avatarBase64.isBlank()) {
-                            val avatarUrl = ch.avatarUrl.ifBlank {
-                                AvatarManager.fetchChannelAvatarUrl(ch.id, ch.handle)
-                            } ?: ytDlpManager.fetchChannelAvatarOnly(ch.id, ch.handle)
-                            if (!avatarUrl.isNullOrBlank()) {
-                                val base64 = AvatarManager.downloadAvatarAsBase64(avatarUrl)
-                                if (!base64.isNullOrBlank()) {
-                                    databaseManager.updateChannelAvatarUrlAndBase64(ch.id, avatarUrl, base64)
-                                }
+                    is RssFetchResult.Success -> {
+                        databaseManager.updateChannelRssState(
+                            channelId = ch.id,
+                            etag = rssResult.etag,
+                            lastModified = rssResult.lastModified,
+                            source = rssResult.source,
+                            failCount = 0,
+                            lastSyncAt = syncTime,
+                        )
+                        if (rssResult.videos.isNotEmpty()) {
+                            val existingIds = databaseManager.getExistingVideoIds(rssResult.videos.map { it.id })
+                            val unseen = rssResult.videos.filterNot { it.id in existingIds }
+                            if (unseen.isNotEmpty()) {
+                                // Persist unseen RSS uploads immediately so the feed updates in <5s.
+                                databaseManager.upsertVideos(unseen, defaultChannelId = ch.id)
+                                newVideosFound += unseen.size
+                                channelsNeedingEnrichment.add(ch to unseen)
                             }
                         }
+                    }
+                    is RssFetchResult.FallbackToYtDlp -> {
+                        val nextSource = if (rssResult.markChannelAsYtDlp) {
+                            ChannelRssClient.SOURCE_YTDLP
+                        } else {
+                            ch.rssSource
+                        }
+                        databaseManager.updateChannelRssState(
+                            channelId = ch.id,
+                            etag = ch.rssEtag,
+                            lastModified = ch.rssLastModified,
+                            source = nextSource,
+                            failCount = ch.rssFailCount + 1,
+                            lastSyncAt = ch.lastSyncAt,
+                        )
+                        channelsNeedingYtDlpFallback.add(ch)
+                    }
+                    is RssFetchResult.RateLimited -> {
+                        rateLimitedCount++
                     }
                 }
             }
 
-            // Also replenish discovery recommendations based on followed channels
-            replenishDiscoveryFeedIfNeeded(force = force)
+            val rssElapsedMs = android.os.SystemClock.elapsedRealtime() - syncStartMs
+            _channelSyncStatus.value = when {
+                rateLimitedCount > 0 -> ChannelSyncStatus.RateLimited
+                channelsNeedingYtDlpFallback.isNotEmpty() -> ChannelSyncStatus.FallingBack(channelsNeedingYtDlpFallback.size)
+                else -> ChannelSyncStatus.RssHealthy
+            }
+            addLog(
+                "RSS pass done in ${rssElapsedMs}ms: $notModifiedCount unchanged, $newVideosFound new across " +
+                    "${channelsNeedingEnrichment.size} channels, ${channelsNeedingYtDlpFallback.size} yt-dlp fallback" +
+                    if (rateLimitedCount > 0) ", $rateLimitedCount rate-limited" else ""
+            )
 
             val finishedTime = System.currentTimeMillis()
             userPreferences.updateLastChannelsSyncTime(finishedTime)
@@ -1059,7 +1135,99 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     lastFeedSyncedAt = finishedTime
                 )
             }
-            addLog("Channels sync completed for ${channelsToSync.size} channels.")
+            val totalElapsedMs = android.os.SystemClock.elapsedRealtime() - syncStartMs
+            addLog("Channels sync completed for ${channelsToSync.size} channels in ${totalElapsedMs}ms.")
+
+            // Tier 2 enrichment, RSS fallbacks, discovery, and missing avatars run non-blocking after sync completes.
+            schedulePostSyncWork(
+                allChannels = channels,
+                channelsNeedingEnrichment = channelsNeedingEnrichment,
+                channelsNeedingYtDlpFallback = channelsNeedingYtDlpFallback,
+                force = force,
+            )
+        }
+    }
+
+    private fun schedulePostSyncWork(
+        allChannels: List<Channel>,
+        channelsNeedingEnrichment: List<Pair<Channel, List<Video>>>,
+        channelsNeedingYtDlpFallback: List<Channel>,
+        force: Boolean,
+    ) {
+        val hasYtDlpWork = channelsNeedingEnrichment.isNotEmpty() || channelsNeedingYtDlpFallback.isNotEmpty()
+        if (postSyncJob?.isActive == true && !force && !hasYtDlpWork) return
+        postSyncJob?.cancel()
+        postSyncJob = viewModelScope.launch(ResonDispatchers.Network) {
+            if (hasYtDlpWork) {
+                val readyState = ytDlpState.first { it is YtDlpState.Ready || it is YtDlpState.Error }
+                if (readyState is YtDlpState.Ready) {
+                    // Use --flat-playlist per channel (no QuickJS watch?v= solving) to enrich durations & drop shorts.
+                    for ((ch, unseenVideos) in channelsNeedingEnrichment) {
+                        if (!isActive) break
+                        val maxFetch = (unseenVideos.size + 4).coerceIn(5, 20)
+                        val ytResult = ytDlpManager.fetchChannelVideos(
+                            channelId = ch.id,
+                            handle = ch.handle,
+                            channelTitle = ch.title,
+                            maxResults = maxFetch,
+                            priority = TaskPriority.BACKGROUND,
+                        )
+                        if (ytResult is Result.Success && ytResult.data.isNotEmpty()) {
+                            databaseManager.upsertVideos(ytResult.data, defaultChannelId = ch.id)
+                        }
+                    }
+
+                    for (ch in channelsNeedingYtDlpFallback) {
+                        if (!isActive) break
+                        val ytResult = ytDlpManager.fetchChannelVideos(
+                            channelId = ch.id,
+                            handle = ch.handle,
+                            channelTitle = ch.title,
+                            maxResults = 20,
+                            priority = TaskPriority.BACKGROUND,
+                            onAvatarExtracted = { avatarUrl ->
+                                if (ch.avatarBase64.isBlank()) {
+                                    viewModelScope.launch {
+                                        val base64 = AvatarManager.downloadAvatarAsBase64(avatarUrl)
+                                        if (!base64.isNullOrBlank()) {
+                                            databaseManager.updateChannelAvatarUrlAndBase64(ch.id, avatarUrl, base64)
+                                        }
+                                    }
+                                }
+                            }
+                        )
+                        if (ytResult is Result.Success && ytResult.data.isNotEmpty()) {
+                            databaseManager.upsertVideos(ytResult.data, defaultChannelId = ch.id)
+                        }
+                        databaseManager.updateChannelLastSyncTime(ch.id, System.currentTimeMillis())
+                    }
+
+                    if (channelsNeedingEnrichment.isNotEmpty() || channelsNeedingYtDlpFallback.isNotEmpty()) {
+                        databaseManager.deleteShortVideos()
+                        addLog("Background metadata enrichment finished.")
+                    }
+                }
+            }
+
+            if (showRecommended.value) {
+                replenishDiscoveryFeedIfNeeded(force = force)
+            }
+
+            val missingAvatars = allChannels.filter { it.avatarBase64.isBlank() }
+            for (ch in missingAvatars) {
+                if (!isActive) break
+                val currentCh = databaseManager.getFollowedChannels().find { it.id == ch.id }
+                if (currentCh != null && currentCh.avatarBase64.isNotBlank()) continue
+                val avatarUrl = ch.avatarUrl.ifBlank {
+                    AvatarManager.fetchChannelAvatarUrl(ch.id, ch.handle)
+                } ?: ytDlpManager.fetchChannelAvatarOnly(ch.id, ch.handle)
+                if (!avatarUrl.isNullOrBlank()) {
+                    val base64 = AvatarManager.downloadAvatarAsBase64(avatarUrl)
+                    if (!base64.isNullOrBlank()) {
+                        databaseManager.updateChannelAvatarUrlAndBase64(ch.id, avatarUrl, base64)
+                    }
+                }
+            }
         }
     }
 
@@ -1071,6 +1239,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * and exact creator references from followed channels and watch history.
      */
     suspend fun replenishDiscoveryFeedIfNeeded(force: Boolean = false) = withContext(ResonDispatchers.Database) {
+        if (!showRecommended.value) return@withContext
         if (force) {
             databaseManager.clearUnplayedDiscoveryVideos()
         }
@@ -1587,36 +1756,87 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun checkUpdate() {
+    fun checkUpdate(onResult: (String) -> Unit = {}) {
         if (updateJob?.isActive == true) return
         updateJob = viewModelScope.launch(ResonDispatchers.Network) {
             addLog("Triggered manual update check...")
-            when (val result = ytDlpManager.update(UpdateChannel.STABLE, force = true)) {
-                is Result.Success -> addLog("Update result: ${result.data}")
-                is Result.Failure -> addLog("Update failed: ${result.message}")
+            channelRssClient.resetCooldown()
+            ytDlpManager.resetRateLimitCooldown()
+            val message = when (val result = ytDlpManager.update(UpdateChannel.STABLE, force = true)) {
+                is Result.Success -> {
+                    addLog("Update result: ${result.data}")
+                    result.data
+                }
+                is Result.Failure -> {
+                    addLog("Update failed: ${result.message}")
+                    result.message
+                }
+            }
+            withContext(ResonDispatchers.Main) {
+                onResult(message)
             }
         }
     }
 
-    fun selfRepair() {
+    fun selfRepair(onResult: (String) -> Unit = {}) {
         if (selfRepairJob?.isActive == true) return
         selfRepairJob = viewModelScope.launch(ResonDispatchers.Network) {
             addLog("Triggered clean self-repair / recovery...")
-            val success = ytDlpManager.performSelfRecovery()
+            channelRssClient.resetCooldown()
+            ytDlpManager.resetRateLimitCooldown()
+            ytDlpManager.resetFastSearchStatus()
+            ytDlpManager.clearStreamCache()
+            databaseManager.resetAllChannelRssState()
+            _channelSyncStatus.value = ChannelSyncStatus.RssHealthy
+
+            val recovered = ytDlpManager.performSelfRecovery()
+            var updateMessage = ""
+            if (recovered) {
+                when (val stable = ytDlpManager.update(UpdateChannel.STABLE, force = true)) {
+                    is Result.Success -> {
+                        updateMessage = stable.data
+                        // If stable is already current, pull nightly to grab same-day YouTube fixes.
+                        if (stable.data.contains("Already up to date", ignoreCase = true)) {
+                            when (val nightly = ytDlpManager.update(UpdateChannel.NIGHTLY, force = true)) {
+                                is Result.Success -> updateMessage = nightly.data
+                                is Result.Failure -> addLog("Nightly fallback update skipped: ${nightly.message}")
+                            }
+                        }
+                    }
+                    is Result.Failure -> {
+                        updateMessage = stable.message
+                        addLog("Stable update failed during repair: ${stable.message}")
+                    }
+                }
+            }
+
             withContext(ResonDispatchers.Database) {
                 databaseManager.syncDownloadedState()
             }
             refreshDatabaseStats()
-            if (success) {
-                addLog("Self-repair completed successfully.")
+
+            val summary = if (recovered) {
+                addLog("Self-repair completed ($updateMessage).")
+                "Self-repair done: $updateMessage"
             } else {
                 addLog("Self-repair failed. Check permissions or network.")
+                "Self-repair failed. Check network or storage."
+            }
+            withContext(ResonDispatchers.Main) {
+                onResult(summary)
             }
         }
     }
 
     fun setThemeColor(color: ThemeColor) = userPreferences.setThemeColor(color)
-    fun setShowRecommended(show: Boolean) = userPreferences.setShowRecommended(show)
+    fun setShowRecommended(show: Boolean) {
+        userPreferences.setShowRecommended(show)
+        if (show) {
+            viewModelScope.launch {
+                replenishDiscoveryFeedIfNeeded(force = false)
+            }
+        }
+    }
     fun setLanguage(lang: String) = userPreferences.setLanguage(lang)
 
     fun refreshDatabaseStats() {
@@ -1683,4 +1903,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val PAGE_SIZE = 25
     }
+}
+
+sealed interface ChannelSyncStatus {
+    data object RssHealthy : ChannelSyncStatus
+    data class FallingBack(val count: Int) : ChannelSyncStatus
+    data object RateLimited : ChannelSyncStatus
 }

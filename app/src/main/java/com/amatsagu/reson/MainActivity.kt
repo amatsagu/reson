@@ -114,6 +114,8 @@ fun ResonApp(viewModel: MainViewModel) {
     val databaseStats by viewModel.databaseStats.collectAsStateWithLifecycle()
     val totalListeningTimeMs by viewModel.totalListeningTimeMs.collectAsStateWithLifecycle()
     val playbackSpeed by viewModel.playbackSpeed.collectAsStateWithLifecycle()
+    val channelSyncStatus by viewModel.channelSyncStatus.collectAsStateWithLifecycle()
+    val fastSearchStatus by viewModel.fastSearchStatus.collectAsStateWithLifecycle()
 
     Box(
         modifier = Modifier
@@ -208,6 +210,8 @@ fun ResonApp(viewModel: MainViewModel) {
                     ResonTab.Settings -> {
                         SettingsScreen(
                             ytDlpState = ytDlpState,
+                            channelSyncStatus = channelSyncStatus,
+                            fastSearchStatus = fastSearchStatus,
                             databaseStats = databaseStats,
                             totalListeningTimeMs = totalListeningTimeMs,
                             currentThemeColor = themeColor,
@@ -216,8 +220,8 @@ fun ResonApp(viewModel: MainViewModel) {
                             onThemeColorSelected = { viewModel.setThemeColor(it) },
                             onShowRecommendedChanged = { viewModel.setShowRecommended(it) },
                             onLanguageSelected = { viewModel.setLanguage(it) },
-                            onCheckUpdate = { viewModel.checkUpdate() },
-                            onSelfRepair = { viewModel.selfRepair() },
+                            onCheckUpdate = { cb -> viewModel.checkUpdate(cb) },
+                            onSelfRepair = { cb -> viewModel.selfRepair(cb) },
                             onExportDatabase = { out, cb -> viewModel.exportDatabase(out, cb) },
                             onImportDatabase = { input, cb -> viewModel.importDatabase(input, cb) },
                             onClearHistory = { viewModel.clearPlaybackHistory() },

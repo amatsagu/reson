@@ -27,10 +27,11 @@ class ResonDatabaseHelper(context: Context) : SQLiteOpenHelper(
             // Negative cache_size specifies memory in KiB (-4000 = ~4 MB RAM cache)
             db.execSQL("PRAGMA cache_size = -4000")
 
-            try {
-                db.execSQL("ALTER TABLE videos ADD COLUMN aspect_ratio REAL NOT NULL DEFAULT 0.0")
-            } catch (_: Exception) {
-            }
+            ensureColumnExists(db, "videos", "aspect_ratio", "REAL NOT NULL DEFAULT 0.0")
+            ensureColumnExists(db, "channels", "rss_etag", "TEXT NOT NULL DEFAULT ''")
+            ensureColumnExists(db, "channels", "rss_last_modified", "TEXT NOT NULL DEFAULT ''")
+            ensureColumnExists(db, "channels", "rss_source", "TEXT NOT NULL DEFAULT ''")
+            ensureColumnExists(db, "channels", "rss_fail_count", "INTEGER NOT NULL DEFAULT 0")
             createIndexes(db)
         } catch (e: Exception) {
             Log.w(TAG, "Error applying SQLite pragmas on open: ${e.message}")
@@ -52,7 +53,11 @@ class ResonDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 subscriber_count_text TEXT NOT NULL DEFAULT '',
                 is_followed INTEGER NOT NULL DEFAULT 1,
                 followed_at INTEGER NOT NULL DEFAULT 0,
-                last_sync_at INTEGER NOT NULL DEFAULT 0
+                last_sync_at INTEGER NOT NULL DEFAULT 0,
+                rss_etag TEXT NOT NULL DEFAULT '',
+                rss_last_modified TEXT NOT NULL DEFAULT '',
+                rss_source TEXT NOT NULL DEFAULT '',
+                rss_fail_count INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent(),
         )
@@ -94,6 +99,22 @@ class ResonDatabaseHelper(context: Context) : SQLiteOpenHelper(
 
         createIndexes(db)
         Log.i(TAG, "Reson SQLite database schema and indexes created successfully.")
+    }
+
+    private fun ensureColumnExists(db: SQLiteDatabase, table: String, column: String, definition: String) {
+        var exists = false
+        db.rawQuery("PRAGMA table_info($table)", null).use { cursor ->
+            val nameIdx = cursor.getColumnIndex("name")
+            while (cursor.moveToNext()) {
+                if (nameIdx >= 0 && cursor.getString(nameIdx) == column) {
+                    exists = true
+                    break
+                }
+            }
+        }
+        if (!exists) {
+            db.execSQL("ALTER TABLE $table ADD COLUMN $column $definition")
+        }
     }
 
     private fun createIndexes(db: SQLiteDatabase) {

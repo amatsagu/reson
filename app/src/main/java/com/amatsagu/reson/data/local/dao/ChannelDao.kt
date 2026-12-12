@@ -84,6 +84,35 @@ class ChannelDao {
         db.update("channels", values, "id = ?", arrayOf(channelId))
     }
 
+    fun updateRssState(
+        db: SQLiteDatabase,
+        channelId: String,
+        etag: String,
+        lastModified: String,
+        source: String,
+        failCount: Int,
+        lastSyncAt: Long,
+    ) {
+        val values = ContentValues().apply {
+            put("rss_etag", etag)
+            put("rss_last_modified", lastModified)
+            put("rss_source", source)
+            put("rss_fail_count", failCount)
+            put("last_sync_at", lastSyncAt)
+        }
+        db.update("channels", values, "id = ?", arrayOf(channelId))
+    }
+
+    fun resetAllRssState(db: SQLiteDatabase) {
+        val values = ContentValues().apply {
+            put("rss_etag", "")
+            put("rss_last_modified", "")
+            put("rss_source", "")
+            put("rss_fail_count", 0)
+        }
+        db.update("channels", values, null, null)
+    }
+
     fun countFollowed(db: SQLiteDatabase): Long {
         db.rawQuery("SELECT COUNT(*) FROM channels WHERE is_followed = 1", null).use { cursor ->
             return if (cursor.moveToFirst()) cursor.getLong(0) else 0L
@@ -118,6 +147,10 @@ class ChannelDao {
         val isFollowed = cursor.getColumnIndexOrThrow("is_followed")
         val followedAt = cursor.getColumnIndexOrThrow("followed_at")
         val lastSyncAt = cursor.getColumnIndex("last_sync_at")
+        val rssEtag = cursor.getColumnIndex("rss_etag")
+        val rssLastModified = cursor.getColumnIndex("rss_last_modified")
+        val rssSource = cursor.getColumnIndex("rss_source")
+        val rssFailCount = cursor.getColumnIndex("rss_fail_count")
     }
 
     private fun cursorToChannel(cursor: Cursor, indices: ChannelCursorIndices): Channel {
@@ -131,6 +164,10 @@ class ChannelDao {
         val isFollowed = cursor.getInt(indices.isFollowed) == 1
         val followedAt = cursor.getLong(indices.followedAt)
         val lastSyncAt = if (indices.lastSyncAt >= 0) cursor.getLong(indices.lastSyncAt) else 0L
+        val rssEtag = if (indices.rssEtag >= 0) cursor.getString(indices.rssEtag) ?: "" else ""
+        val rssLastModified = if (indices.rssLastModified >= 0) cursor.getString(indices.rssLastModified) ?: "" else ""
+        val rssSource = if (indices.rssSource >= 0) cursor.getString(indices.rssSource) ?: "" else ""
+        val rssFailCount = if (indices.rssFailCount >= 0) cursor.getInt(indices.rssFailCount) else 0
         return Channel(
             id = id,
             title = title,
@@ -142,6 +179,10 @@ class ChannelDao {
             isFollowed = isFollowed,
             followedAt = followedAt,
             lastSyncAt = lastSyncAt,
+            rssEtag = rssEtag,
+            rssLastModified = rssLastModified,
+            rssSource = rssSource,
+            rssFailCount = rssFailCount,
         )
     }
 }

@@ -106,11 +106,19 @@
     <string name="settings_app_details_title">App Details</string>
     <string name="settings_engine_version">Media Engine</string>
     <string name="settings_cache_version">Data Format</string>
+    <string name="settings_channel_sync_status">Channel Sync</string>
+    <string name="settings_fast_search_status">Channel Search</string>
+    <string name="status_sync_rss_healthy">RSS (Fast)</string>
+    <string name="status_sync_fallback">yt-dlp fallback (%1$d)</string>
+    <string name="status_sync_rate_limited">RSS rate-limited</string>
+    <string name="status_search_ready">Direct HTTP (Ready)</string>
+    <string name="status_search_healthy">Direct HTTP (Fast)</string>
+    <string name="status_search_fallback">yt-dlp fallback (update app)</string>
     <string name="settings_downloaded_count">Downloaded Locally</string>
     <string name="settings_cache_size">Cache size</string>
     <string name="settings_total_listening_time">Total Listening Time</string>
     <string name="settings_self_repair_title">Self-Repair System</string>
-    <string name="settings_self_repair_desc">This will verify media components and restore local data integrity to fix unexpected playback or syncing issues. Continue?</string>
+    <string name="settings_self_repair_desc">This will re-extract media components, update yt-dlp to the latest release (falling back to nightly if needed), reset sync/search fallbacks, and verify local downloads. Continue?</string>
     <string name="settings_self_repair_confirm">Run Self-Repair</string>
     <string name="settings_self_repair_cancel">Cancel</string>
 

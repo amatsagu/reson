@@ -40,6 +40,10 @@ data class Channel(
     val lastVideoReleaseSec: Long = 0L,
     val followedAt: Long = 0L,
     val lastSyncAt: Long = 0L,
+    val rssEtag: String = "",
+    val rssLastModified: String = "",
+    val rssSource: String = "",
+    val rssFailCount: Int = 0,
 )
 
 @Immutable

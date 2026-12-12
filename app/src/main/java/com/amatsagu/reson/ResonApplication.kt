@@ -46,7 +46,11 @@ class ResonApplication : Application(), ImageLoaderFactory {
             val ready = ytDlpManager.initialize()
             if (ready) {
                 Log.i(TAG, "Checking for yt-dlp updates on start...")
-                ytDlpManager.update()
+                val updateResult = ytDlpManager.update()
+                if (updateResult is Result.Success && updateResult.data.startsWith("Successfully updated")) {
+                    com.amatsagu.reson.data.local.DatabaseManager.getInstance(this@ResonApplication)
+                        .resetAllChannelRssState()
+                }
             }
         }
 

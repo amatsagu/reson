@@ -65,6 +65,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.amatsagu.reson.ChannelSyncStatus
+import com.amatsagu.reson.FastSearchStatus
 import com.amatsagu.reson.R
 import com.amatsagu.reson.YtDlpState
 import com.amatsagu.reson.data.local.DatabaseStats
@@ -76,6 +78,8 @@ import java.util.Locale
 @Composable
 fun SettingsScreen(
     ytDlpState: YtDlpState,
+    channelSyncStatus: ChannelSyncStatus = ChannelSyncStatus.RssHealthy,
+    fastSearchStatus: FastSearchStatus = FastSearchStatus.Ready,
     databaseStats: DatabaseStats?,
     totalListeningTimeMs: Long,
     currentThemeColor: ThemeColor,
@@ -84,8 +88,8 @@ fun SettingsScreen(
     onThemeColorSelected: (ThemeColor) -> Unit,
     onShowRecommendedChanged: (Boolean) -> Unit,
     onLanguageSelected: (String) -> Unit,
-    onCheckUpdate: () -> Unit,
-    onSelfRepair: () -> Unit,
+    onCheckUpdate: ((String) -> Unit) -> Unit,
+    onSelfRepair: ((String) -> Unit) -> Unit,
     onExportDatabase: (OutputStream, (Boolean, String?) -> Unit) -> Unit,
     onImportDatabase: (InputStream, (Boolean, String?) -> Unit) -> Unit,
     onDeleteAllData: (() -> Unit) -> Unit,
@@ -181,7 +185,31 @@ fun SettingsScreen(
 
                 DetailRow(
                     label = stringResource(R.string.settings_cache_version),
-                    value = "Reson Format 1.0"
+                    value = "Reson Format 1.1"
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                val syncStatusText = when (channelSyncStatus) {
+                    is ChannelSyncStatus.RssHealthy -> stringResource(R.string.status_sync_rss_healthy)
+                    is ChannelSyncStatus.FallingBack -> stringResource(R.string.status_sync_fallback, channelSyncStatus.count)
+                    is ChannelSyncStatus.RateLimited -> stringResource(R.string.status_sync_rate_limited)
+                }
+                DetailRow(
+                    label = stringResource(R.string.settings_channel_sync_status),
+                    value = syncStatusText
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                val searchStatusText = when (fastSearchStatus) {
+                    is FastSearchStatus.Ready -> stringResource(R.string.status_search_ready)
+                    is FastSearchStatus.Healthy -> stringResource(R.string.status_search_healthy)
+                    is FastSearchStatus.Fallback -> stringResource(R.string.status_search_fallback)
+                }
+                DetailRow(
+                    label = stringResource(R.string.settings_fast_search_status),
+                    value = searchStatusText
                 )
 
                 Spacer(modifier = Modifier.height(8.dp))
@@ -216,7 +244,12 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     OutlinedButton(
-                        onClick = onCheckUpdate,
+                        onClick = {
+                            Toast.makeText(context, "Checking for engine updates...", Toast.LENGTH_SHORT).show()
+                            onCheckUpdate { msg ->
+                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            }
+                        },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp)
                     ) {
@@ -499,8 +532,10 @@ fun SettingsScreen(
                 Button(
                     onClick = {
                         showSelfRepairDialog = false
-                        onSelfRepair()
                         Toast.makeText(context, "Running self-repair...", Toast.LENGTH_SHORT).show()
+                        onSelfRepair { msg ->
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        }
                     }
                 ) {
                     Text(text = stringResource(R.string.settings_self_repair_confirm))

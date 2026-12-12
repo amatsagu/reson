@@ -92,6 +92,12 @@ sealed interface RateLimitStatus {
     data class Blocked(val message: String, val backoffSeconds: Long) : RateLimitStatus
 }
 
+sealed interface FastSearchStatus {
+    data object Ready : FastSearchStatus
+    data object Healthy : FastSearchStatus
+    data class Fallback(val reason: String) : FastSearchStatus
+}
+
 class YtDlpManager private constructor(private val appContext: Context) {
 
     private val _state = MutableStateFlow<YtDlpState>(YtDlpState.Uninitialized)
@@ -99,6 +105,9 @@ class YtDlpManager private constructor(private val appContext: Context) {
 
     private val _rateLimitStatus = MutableStateFlow<RateLimitStatus>(RateLimitStatus.Normal)
     val rateLimitStatus: StateFlow<RateLimitStatus> = _rateLimitStatus.asStateFlow()
+
+    private val _fastSearchStatus = MutableStateFlow<FastSearchStatus>(FastSearchStatus.Ready)
+    val fastSearchStatus: StateFlow<FastSearchStatus> = _fastSearchStatus.asStateFlow()
 
     private val mutex = Mutex()
     private val networkDispatcher = ResonDispatchers.Network
@@ -133,10 +142,7 @@ class YtDlpManager private constructor(private val appContext: Context) {
                     is com.amatsagu.reson.core.network.NetworkTransition.Restored -> {
                         // Reset rate limits and cooldowns on IP / network route change
                         Log.i(TAG, "Network transition observed. Resetting rate limit cooldowns.")
-                        consecutiveRateLimits = 0
-                        rateLimitCooldownUntilEpochMs = 0L
-                        _rateLimitStatus.value = RateLimitStatus.Normal
-                        wakeSignal.trySend(Unit)
+                        resetRateLimitCooldown()
                     }
                     is com.amatsagu.reson.core.network.NetworkTransition.Lost -> {}
                 }
@@ -813,6 +819,11 @@ class YtDlpManager private constructor(private val appContext: Context) {
                 try {
                     val updateStatus = YoutubeDL.getInstance().updateYoutubeDL(appContext, channel)
                     val newVersion = getVersionName()
+                    if (updateStatus == UpdateStatus.DONE) {
+                        resetRateLimitCooldown()
+                        resetFastSearchStatus()
+                        clearStreamCache()
+                    }
 
                     val message = when (updateStatus) {
                         UpdateStatus.DONE -> "Successfully updated to $newVersion"
@@ -846,6 +857,23 @@ class YtDlpManager private constructor(private val appContext: Context) {
         streamCacheMutex.withLock {
             streamUrlCache.remove(videoId)
         }
+    }
+
+    suspend fun clearStreamCache() {
+        streamCacheMutex.withLock {
+            streamUrlCache.clear()
+        }
+    }
+
+    fun resetRateLimitCooldown() {
+        consecutiveRateLimits = 0
+        rateLimitCooldownUntilEpochMs = 0L
+        _rateLimitStatus.value = RateLimitStatus.Normal
+        wakeSignal.trySend(Unit)
+    }
+
+    fun resetFastSearchStatus() {
+        _fastSearchStatus.value = FastSearchStatus.Ready
     }
 
     /**
@@ -1276,10 +1304,13 @@ class YtDlpManager private constructor(private val appContext: Context) {
         try {
             val directChannels = fetchChannelsDirectHttp(channelSearchUrl, maxResults)
             if (directChannels.isNotEmpty()) {
+                _fastSearchStatus.value = FastSearchStatus.Healthy
                 Log.i(TAG, "Direct channel search for '$trimmed' succeeded with ${directChannels.size} channels")
                 return@withContext Result.Success(directChannels)
             }
+            _fastSearchStatus.value = FastSearchStatus.Fallback("Direct HTTP returned empty results")
         } catch (e: Exception) {
+            _fastSearchStatus.value = FastSearchStatus.Fallback(e.message ?: "Direct HTTP failed")
             Log.w(TAG, "Direct channel search failed for '$trimmed', falling back to yt-dlp: ${e.message}")
         }
 
@@ -1649,6 +1680,7 @@ class YtDlpManager private constructor(private val appContext: Context) {
                 addOption("--dump-single-json")
                 addOption("--skip-download")
                 addOption("--no-warnings")
+                addOption("--socket-timeout", "10")
                 addOption("--playlist-start", startIndex.toString())
                 addOption("--playlist-end", targetEnd.toString())
                 addOption("--extractor-args", "youtubetab:approximate_date")

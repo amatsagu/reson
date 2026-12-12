@@ -123,6 +123,37 @@ class DatabaseManager private constructor(private val appContext: Context) {
         }
     }
 
+    suspend fun updateChannelRssState(
+        channelId: String,
+        etag: String,
+        lastModified: String,
+        source: String,
+        failCount: Int,
+        lastSyncAt: Long,
+    ): Unit = withContext(dispatcher) {
+        mutex.withLock {
+            val db = dbHelper.writableDatabase
+            channelDao.updateRssState(db, channelId, etag, lastModified, source, failCount, lastSyncAt)
+        }
+    }
+
+    suspend fun resetAllChannelRssState(): Unit = withContext(dispatcher) {
+        mutex.withLock {
+            val db = dbHelper.writableDatabase
+            channelDao.resetAllRssState(db)
+        }
+    }
+
+    suspend fun getExistingVideoIds(videoIds: Collection<String>): Set<String> = withContext(dispatcher) {
+        val db = dbHelper.readableDatabase
+        videoDao.getExistingVideoIds(db, videoIds)
+    }
+
+    suspend fun getLatestReleaseTimestampByChannel(): Map<String, Long> = withContext(dispatcher) {
+        val db = dbHelper.readableDatabase
+        videoDao.getLatestReleaseTimestampByChannel(db)
+    }
+
     suspend fun upsertVideos(videos: List<Video>, defaultChannelId: String = ""): Unit = withContext(dispatcher) {
         val validVideos = videos.filterNot { 
             com.amatsagu.reson.YtDlpManager.isLockedVideoTitle(it.title) ||
