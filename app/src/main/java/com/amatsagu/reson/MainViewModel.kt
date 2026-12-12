@@ -895,6 +895,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Idempotently unfollows a creator channel so hold-to-unfollow can never accidentally re-follow.
+     */
+    fun unfollowChannel(channel: Channel) {
+        if (!_uiState.value.followedChannels.contains(channel.id)) return
+
+        _uiState.update { current ->
+            val updatedSearchResults = current.searchResults.map { item ->
+                if (item is SearchResultItem.Creator && item.channel.id == channel.id) {
+                    SearchResultItem.Creator(item.channel.copy(isFollowed = false))
+                } else {
+                    item
+                }
+            }
+            current.copy(searchResults = updatedSearchResults)
+        }
+
+        viewModelScope.launch {
+            addLog("Unfollowing channel: ${channel.title}")
+            databaseManager.unfollowChannel(channel.id)
+            if (_uiState.value.selectedChannelId == channel.id) {
+                selectChannelFilter(null)
+            }
+        }
+    }
+
     private var avatarSyncJob: Job? = null
 
     private fun ensureFollowedChannelAvatars(channels: List<Channel>) {

@@ -181,6 +181,7 @@ fun ResonApp(viewModel: MainViewModel) {
                             isPlaybackActive = uiState.isPlaying,
                             isAudioBuffering = uiState.isAudioBuffering,
                             onSelectChannel = { viewModel.selectChannelFilter(it) },
+                            onUnfollowChannel = { viewModel.unfollowChannel(it) },
                             onPlayVideo = { viewModel.playVideo(it) },
                             onDownloadVideo = { viewModel.downloadVideo(it) },
                             onLoadMore = { viewModel.loadMoreChannelVideos() },
@@ -555,6 +556,7 @@ fun ChannelsScreen(
     isPlaybackActive: Boolean = false,
     isAudioBuffering: Boolean = false,
     onSelectChannel: (String?) -> Unit,
+    onUnfollowChannel: (Channel) -> Unit = {},
     onPlayVideo: (Video) -> Unit,
     onDownloadVideo: (Video) -> Unit,
     onLoadMore: () -> Unit,
@@ -672,7 +674,8 @@ fun ChannelsScreen(
                                 isSelected = selectedChannelId == channel.id,
                                 onClick = {
                                     onSelectChannel(if (selectedChannelId == channel.id) null else channel.id)
-                                }
+                                },
+                                onUnfollow = { onUnfollowChannel(channel) },
                             )
                         }
                     }
