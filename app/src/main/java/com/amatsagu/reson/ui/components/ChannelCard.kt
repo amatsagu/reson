@@ -1,5 +1,9 @@
 package com.amatsagu.reson.ui.components
 
+import android.os.VibrationAttributes
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -27,6 +31,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,6 +51,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.res.stringResource
@@ -70,6 +76,39 @@ import kotlin.time.Duration.Companion.milliseconds
 private val ChannelDangerRed = Color(0xFFE53935)
 private const val UNFOLLOW_HOLD_GRACE_MS = 180L
 private const val UNFOLLOW_HOLD_FILL_MS = 4820
+private const val UNFOLLOW_VIBRATION_STEPS = 24
+private const val UNFOLLOW_MIN_AMPLITUDE = 18
+private const val UNFOLLOW_MAX_RAMP_AMPLITUDE = 235
+private const val UNFOLLOW_CONFIRM_VIBRATION_MS = 110L
+private const val UNFOLLOW_FALLBACK_VIBRATION_MS = 180L
+
+private fun buildRampVibrationEffect(): VibrationEffect {
+    val stepMs = (UNFOLLOW_HOLD_FILL_MS / UNFOLLOW_VIBRATION_STEPS).toLong()
+    val timings = LongArray(UNFOLLOW_VIBRATION_STEPS) { stepMs }
+    timings[UNFOLLOW_VIBRATION_STEPS - 1] += (UNFOLLOW_HOLD_FILL_MS - stepMs * UNFOLLOW_VIBRATION_STEPS)
+    val amplitudes = IntArray(UNFOLLOW_VIBRATION_STEPS) { index ->
+        val t = index.toFloat() / (UNFOLLOW_VIBRATION_STEPS - 1).coerceAtLeast(1)
+        val eased = t * t
+        (UNFOLLOW_MIN_AMPLITUDE + (UNFOLLOW_MAX_RAMP_AMPLITUDE - UNFOLLOW_MIN_AMPLITUDE) * eased)
+            .toInt()
+            .coerceIn(1, 255)
+    }
+    return VibrationEffect.createWaveform(timings, amplitudes, -1)
+}
+
+private fun Vibrator.vibrateTouch(effect: VibrationEffect) {
+    try {
+        vibrate(effect, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_TOUCH))
+    } catch (_: Exception) {
+    }
+}
+
+private fun Vibrator.cancelSafely() {
+    try {
+        cancel()
+    } catch (_: Exception) {
+    }
+}
 
 @Composable
 fun ChannelAvatarCard(
@@ -94,13 +133,32 @@ fun ChannelAvatarCard(
     val currentOnClick by rememberUpdatedState(onClick)
     val currentOnUnfollow by rememberUpdatedState(onUnfollow)
     val coroutineScope = rememberCoroutineScope()
+    val context = LocalContext.current
     val hapticFeedback = LocalHapticFeedback.current
     val viewConfiguration = LocalViewConfiguration.current
+    val vibrator = remember(context) {
+        context.getSystemService(VibratorManager::class.java)?.defaultVibrator
+    }
+    val hasVibrator = remember(vibrator) { vibrator?.hasVibrator() == true }
+    val supportsDynamicVibration = remember(vibrator) {
+        vibrator?.hasVibrator() == true && vibrator.hasAmplitudeControl()
+    }
+    val rampEffect = remember(supportsDynamicVibration) {
+        if (supportsDynamicVibration) buildRampVibrationEffect() else null
+    }
 
     val fillProgress = remember(channel.id) { Animatable(0f) }
     val popScale = remember(channel.id) { Animatable(1f) }
     val popAlpha = remember(channel.id) { Animatable(1f) }
     var isUnfollowing by remember(channel.id) { mutableStateOf(false) }
+
+    DisposableEffect(channel.id, vibrator) {
+        onDispose {
+            if (!isUnfollowing) {
+                vibrator?.cancelSafely()
+            }
+        }
+    }
 
     val progress = fillProgress.value
     val baseBorderColor = if (isSelected) {
@@ -133,6 +191,9 @@ fun ChannelAvatarCard(
                     val touchSlop = viewConfiguration.touchSlop
                     val holdJob = coroutineScope.launch {
                         delay(UNFOLLOW_HOLD_GRACE_MS.milliseconds)
+                        if (supportsDynamicVibration && rampEffect != null) {
+                            vibrator?.vibrateTouch(rampEffect)
+                        }
                         fillProgress.animateTo(
                             targetValue = 1f,
                             animationSpec = tween(
@@ -143,7 +204,18 @@ fun ChannelAvatarCard(
                         val unfollowCallback = currentOnUnfollow
                         if (isActive && !isUnfollowing && unfollowCallback != null) {
                             isUnfollowing = true
-                            hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                            when {
+                                supportsDynamicVibration -> vibrator?.vibrateTouch(
+                                    VibrationEffect.createOneShot(UNFOLLOW_CONFIRM_VIBRATION_MS, 255),
+                                )
+                                hasVibrator -> vibrator?.vibrateTouch(
+                                    VibrationEffect.createOneShot(
+                                        UNFOLLOW_FALLBACK_VIBRATION_MS,
+                                        VibrationEffect.DEFAULT_AMPLITUDE,
+                                    ),
+                                )
+                                else -> hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                            }
                             // Run pop outside holdJob so lifting the finger mid-pop still finishes unfollowing.
                             coroutineScope.launch {
                                 popScale.snapTo(0.95f)
@@ -188,6 +260,9 @@ fun ChannelAvatarCard(
 
                     if (!isUnfollowing) {
                         holdJob.cancel()
+                        if (supportsDynamicVibration) {
+                            vibrator?.cancelSafely()
+                        }
                         val hadStartedFilling = fillProgress.value > 0f
                         if (hadStartedFilling) {
                             coroutineScope.launch {
