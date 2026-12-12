@@ -101,35 +101,53 @@ class AudioPlayerManager(
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
             if (playWhenReady) {
                 applyRewindIfPausedLong()
+            } else {
+                interruptionStartTimeMs = 0L
+                wasPlayingBeforeInterruption = false
             }
         }
 
         override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
             when (playbackSuppressionReason) {
                 Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS -> {
-                    Log.i(TAG, "Audio focus lost transiently (interruption started)")
-                    interruptionStartTimeMs = android.os.SystemClock.elapsedRealtime()
-                    wasPlayingBeforeInterruption = true
+                    // Media3 keeps audio focus while paused, so transient focus loss fires even when playWhenReady is false.
+                    val isPlaybackActive = exoPlayer.playWhenReady &&
+                        exoPlayer.playbackState != Player.STATE_ENDED &&
+                        exoPlayer.playbackState != Player.STATE_IDLE
+                    if (isPlaybackActive) {
+                        Log.i(TAG, "Audio focus lost transiently (interruption started)")
+                        interruptionStartTimeMs = android.os.SystemClock.elapsedRealtime()
+                        wasPlayingBeforeInterruption = true
+                    } else {
+                        Log.d(TAG, "Ignoring transient audio focus loss while playback is paused")
+                        interruptionStartTimeMs = 0L
+                        wasPlayingBeforeInterruption = false
+                    }
                 }
                 Player.PLAYBACK_SUPPRESSION_REASON_NONE -> {
-                    if (wasPlayingBeforeInterruption) {
+                    val shouldResume = wasPlayingBeforeInterruption &&
+                        exoPlayer.playWhenReady &&
+                        exoPlayer.playbackState != Player.STATE_ENDED &&
+                        exoPlayer.playbackState != Player.STATE_IDLE
+                    val duration = if (interruptionStartTimeMs > 0L) {
+                        android.os.SystemClock.elapsedRealtime() - interruptionStartTimeMs
+                    } else 0L
+                    interruptionStartTimeMs = 0L
+                    wasPlayingBeforeInterruption = false
+
+                    if (shouldResume) {
                         Log.i(TAG, "Audio focus restored (interruption ended) - auto-resuming")
-                        val duration = if (interruptionStartTimeMs > 0L) {
-                            android.os.SystemClock.elapsedRealtime() - interruptionStartTimeMs
-                        } else 0L
                         if (duration >= 60_000L) {
                             val currentPos = exoPlayer.currentPosition.coerceAtLeast(0L)
                             val targetPos = (currentPos - 15_000L).coerceAtLeast(0L)
-                            Log.i(TAG, "Interruption lasted ${duration / 1000}s (>60s). Rewinding 15s to $targetPos ms before auto-resuming")
+                            Log.i(TAG, "Interruption lasted ${duration / 1000}s (>=60s). Rewinding 15s to $targetPos ms before auto-resuming")
                             exoPlayer.seekTo(targetPos)
                             val dur = exoPlayer.duration.coerceAtLeast(0L)
                             val progress = if (dur > 0) (targetPos.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
                             _playbackState.update { it.copy(currentPositionMs = targetPos, progress = progress) }
                             saveCurrentProgress()
                         }
-                        interruptionStartTimeMs = 0L
-                        wasPlayingBeforeInterruption = false
-                        exoPlayer.play()
+                        pausedTimestampMs = 0L
                     }
                 }
                 else -> {}
@@ -161,6 +179,8 @@ class AudioPlayerManager(
                     }
                 }
                 Player.STATE_ENDED -> {
+                    interruptionStartTimeMs = 0L
+                    wasPlayingBeforeInterruption = false
                     currentPlaybackSpeed = 1.0f
                     exoPlayer.setPlaybackSpeed(1.0f)
                     _playbackState.update {
@@ -629,6 +649,9 @@ class AudioPlayerManager(
             continuousBufferingMs = 0L
             wasPlayingBeforeNetworkLoss = false
             stallPositionMs = 0L
+            pausedTimestampMs = 0L
+            interruptionStartTimeMs = 0L
+            wasPlayingBeforeInterruption = false
             currentPlaybackSpeed = 1.0f
             exoPlayer.setPlaybackSpeed(1.0f)
             exoPlayer.stop()
