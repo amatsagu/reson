@@ -13,7 +13,11 @@ import com.amatsagu.reson.core.coroutines.ResonDispatchers
 import com.amatsagu.reson.model.Channel
 import com.amatsagu.reson.model.SearchResultItem
 import com.amatsagu.reson.model.Video
+import com.amatsagu.reson.data.DirectStreamDownloader
+import com.amatsagu.reson.data.DownloadCancelToken
+import com.amatsagu.reson.data.HttpStatusException
 import com.amatsagu.reson.data.local.AvatarManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -31,6 +35,7 @@ import kotlin.time.Duration.Companion.milliseconds
 import java.io.File
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.PriorityBlockingQueue
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.CoroutineContext
@@ -132,6 +137,7 @@ class YtDlpManager private constructor(private val appContext: Context) {
         }
     } // videoId -> (streamUrl, expiryEpochMs)
     private val streamCacheMutex = Mutex()
+    private val activeDirectDownloads = ConcurrentHashMap<String, DownloadCancelToken>()
 
     init {
         startQueueWorker()
@@ -913,11 +919,12 @@ class YtDlpManager private constructor(private val appContext: Context) {
                 ensureReady()
                 val videoUrl = if (videoId.startsWith("http")) videoId else "https://www.youtube.com/watch?v=$videoId"
 
+                // Try yt-dlp's self-updated default client first before overriding player_client.
                 val clientOptions = listOf(
-                    "youtube:player_client=android,web",
-                    "youtube:player_client=ios,web",
+                    "",
                     "youtube:player_client=tv_embedded",
-                    ""
+                    "youtube:player_client=android,web",
+                    "youtube:player_client=ios,web"
                 )
 
                 val formatOptions = listOf(
@@ -1007,7 +1014,6 @@ class YtDlpManager private constructor(private val appContext: Context) {
         val downloadsDir = File(appContext.filesDir, "downloads")
         if (!downloadsDir.exists()) downloadsDir.mkdirs()
 
-        // 1. Check if already completely downloaded on disk
         val existing = downloadsDir.listFiles { _, name ->
             name.startsWith(videoId) && !name.endsWith(".part") && !name.endsWith(".download") && !name.endsWith(".ytdl")
         }?.firstOrNull { it.length() > 1024 }
@@ -1017,106 +1023,152 @@ class YtDlpManager private constructor(private val appContext: Context) {
             return@withContext Result.Success(existing)
         }
 
-        // Clean up any stale partial downloads before starting
         downloadsDir.listFiles { _, name ->
             name.startsWith(videoId) && (name.contains(".download") || name.endsWith(".part") || name.endsWith(".ytdl"))
         }?.forEach { it.delete() }
 
-        executeQueued(TaskPriority.IMMEDIATE, "Download:$videoId") {
-            try {
-                ensureReady()
+        val cancelToken = DownloadCancelToken()
+        activeDirectDownloads[videoId] = cancelToken
+        val tempFile = File(downloadsDir, "$videoId.download")
 
-                // Strategy 1: Direct stream URL download (fast, reliable, smooth progress)
-                val streamResult = getAudioStreamUrl(videoId, forceRefresh = false, priority = TaskPriority.IMMEDIATE)
+        try {
+            // Direct HTTP download runs outside executeQueued so it never stalls the yt-dlp queue.
+            for (attempt in 0..1) {
+                if (cancelToken.isCancelled) throw CancellationException("Download cancelled")
+                val forceRefresh = attempt > 0
+                val streamResult = getAudioStreamUrl(
+                    videoId = videoId,
+                    forceRefresh = forceRefresh,
+                    priority = TaskPriority.IMMEDIATE,
+                )
                 if (streamResult is Result.Success) {
-                    val streamUrl = streamResult.data
-                    val tempFile = File(downloadsDir, "$videoId.download")
                     try {
-                        Log.d(TAG, "Attempting direct stream download for $videoId...")
-                        val detectedExt = downloadStreamToFile(streamUrl, tempFile, onProgress)
-                        if (detectedExt != null && tempFile.exists() && tempFile.length() > 1024) {
+                        Log.d(TAG, "Attempting chunked direct stream download for $videoId (attempt ${attempt + 1})...")
+                        val dlStartMs = System.currentTimeMillis()
+                        val detectedExt = DirectStreamDownloader.download(
+                            streamUrl = streamResult.data,
+                            destFile = tempFile,
+                            cancelToken = cancelToken,
+                            onProgress = onProgress,
+                        )
+                        val dlMs = System.currentTimeMillis() - dlStartMs
+                        if (tempFile.exists() && tempFile.length() > 1024) {
                             val finalFile = File(downloadsDir, "$videoId.$detectedExt")
                             if (finalFile.exists()) finalFile.delete()
                             if (tempFile.renameTo(finalFile)) {
-                                Log.i(TAG, "Direct stream download successful: ${finalFile.name} (${finalFile.length() / 1024} KB, format: $detectedExt)")
+                                Log.i(TAG, "Direct stream download successful: ${finalFile.name} (${finalFile.length() / 1024} KB, format: $detectedExt, ${dlMs}ms)")
                                 onProgress(1f)
-                                return@executeQueued Result.Success(finalFile)
+                                return@withContext Result.Success(finalFile)
                             }
                         }
-                    } catch (e: Throwable) {
-                        Log.w(TAG, "Direct stream download failed for $videoId: ${e.message}. Falling back to yt-dlp downloader.")
+                        break
+                    } catch (e: CancellationException) {
                         if (tempFile.exists()) tempFile.delete()
-                    }
-                }
-
-                // Strategy 2: Native yt-dlp download execution with atomic temp rename
-                val videoUrl = if (videoId.startsWith("http")) videoId else "https://www.youtube.com/watch?v=$videoId"
-                val outputTemplate = File(downloadsDir, "$videoId.download.%(ext)s").absolutePath
-                val clientOptions = listOf(
-                    "youtube:player_client=android,web",
-                    "youtube:player_client=ios,web",
-                    ""
-                )
-
-                var lastError: Throwable? = null
-                for (clientArg in clientOptions) {
-                    try {
-                        val request = YoutubeDLRequest(videoUrl).apply {
-                            addOption("-f", "bestaudio/best")
-                            addOption("-o", outputTemplate)
-                            addOption("--no-playlist")
-                            addOption("--no-warnings")
-                            if (clientArg.isNotBlank()) {
-                                addOption("--extractor-args", clientArg)
-                            }
+                        throw e
+                    } catch (e: HttpStatusException) {
+                        if (tempFile.exists()) tempFile.delete()
+                        if (attempt == 0 && e.code in listOf(403, 404, 410)) {
+                            Log.w(TAG, "Stream URL returned HTTP ${e.code} for $videoId. Refreshing URL and retrying...")
+                            invalidateStreamCache(videoId)
+                            continue
                         }
-                        val processId = "dl_$videoId"
-                        Log.d(TAG, "Executing yt-dlp download for $videoId (client: '$clientArg')...")
-                        YoutubeDL.getInstance().execute(request, processId) { progress, _, _ ->
-                            val normalized = (progress / 100f).coerceIn(0f, 1f)
-                            onProgress(normalized)
-                        }
-
-                        val downloadedTemp = downloadsDir.listFiles { _, name ->
-                            name.startsWith("$videoId.download") && !name.endsWith(".part") && !name.endsWith(".ytdl")
-                        }?.firstOrNull { it.length() > 1024 }
-
-                        if (downloadedTemp != null && downloadedTemp.exists()) {
-                            val ext = downloadedTemp.extension.ifBlank { "webm" }
-                            val finalFile = File(downloadsDir, "$videoId.$ext")
-                            if (finalFile.exists()) finalFile.delete()
-                            if (downloadedTemp.renameTo(finalFile)) {
-                                Log.i(TAG, "yt-dlp download successful: ${finalFile.name} (${finalFile.length() / 1024} KB)")
-                                onProgress(1f)
-                                return@executeQueued Result.Success(finalFile)
-                            }
-                        }
+                        Log.w(TAG, "Direct stream download failed for $videoId: ${e.message}. Falling back to yt-dlp downloader.")
+                        break
                     } catch (e: Throwable) {
-                        Log.w(TAG, "yt-dlp download failed with client '$clientArg': ${e.message}")
-                        lastError = e
-                        if (isRateLimitError(e)) break
+                        if (tempFile.exists()) tempFile.delete()
+                        if (cancelToken.isCancelled) throw CancellationException("Download cancelled", e)
+                        Log.w(TAG, "Direct stream download failed for $videoId: ${e.message}. Falling back to yt-dlp downloader.")
+                        break
                     }
+                } else {
+                    break
                 }
-
-                // Cleanup any partial files if yt-dlp failed
-                downloadsDir.listFiles { _, name ->
-                    name.startsWith(videoId) && (name.contains(".download") || name.endsWith(".part") || name.endsWith(".ytdl"))
-                }?.forEach { it.delete() }
-
-                val err = lastError ?: IllegalStateException("Download file not found on disk")
-                Result.Failure(err, err.message ?: "Failed to download audio file")
-            } catch (e: Throwable) {
-                Log.e(TAG, "Unexpected error in downloadAudio for $videoId", e)
-                Result.Failure(e, e.message ?: "Download failed")
             }
+
+            if (cancelToken.isCancelled) throw CancellationException("Download cancelled")
+
+            executeQueued(TaskPriority.IMMEDIATE, "Download:$videoId") {
+                try {
+                    if (cancelToken.isCancelled) throw CancellationException("Download cancelled")
+                    ensureReady()
+
+                    val videoUrl = if (videoId.startsWith("http")) videoId else "https://www.youtube.com/watch?v=$videoId"
+                    val outputTemplate = File(downloadsDir, "$videoId.download.%(ext)s").absolutePath
+                    val clientOptions = listOf(
+                        "",
+                        "youtube:player_client=tv_embedded",
+                        "youtube:player_client=android,web",
+                        "youtube:player_client=ios,web"
+                    )
+
+                    var lastError: Throwable? = null
+                    for (clientArg in clientOptions) {
+                        if (cancelToken.isCancelled) throw CancellationException("Download cancelled")
+                        try {
+                            val request = YoutubeDLRequest(videoUrl).apply {
+                                addOption("-f", "bestaudio/best")
+                                addOption("-o", outputTemplate)
+                                addOption("--no-playlist")
+                                addOption("--no-warnings")
+                                if (clientArg.isNotBlank()) {
+                                    addOption("--extractor-args", clientArg)
+                                }
+                            }
+                            val processId = "dl_$videoId"
+                            Log.d(TAG, "Executing yt-dlp download for $videoId (client: '$clientArg')...")
+                            YoutubeDL.getInstance().execute(request, processId) { progress, _, _ ->
+                                val normalized = (progress / 100f).coerceIn(0f, 1f)
+                                onProgress(normalized)
+                            }
+
+                            val downloadedTemp = downloadsDir.listFiles { _, name ->
+                                name.startsWith("$videoId.download") && !name.endsWith(".part") && !name.endsWith(".ytdl")
+                            }?.firstOrNull { it.length() > 1024 }
+
+                            if (downloadedTemp != null && downloadedTemp.exists()) {
+                                val ext = downloadedTemp.extension.ifBlank { "webm" }
+                                val finalFile = File(downloadsDir, "$videoId.$ext")
+                                if (finalFile.exists()) finalFile.delete()
+                                if (downloadedTemp.renameTo(finalFile)) {
+                                    Log.i(TAG, "yt-dlp download successful: ${finalFile.name} (${finalFile.length() / 1024} KB)")
+                                    onProgress(1f)
+                                    return@executeQueued Result.Success(finalFile)
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Throwable) {
+                            if (cancelToken.isCancelled) throw CancellationException("Download cancelled", e)
+                            Log.w(TAG, "yt-dlp download failed with client '$clientArg': ${e.message}")
+                            lastError = e
+                            if (isRateLimitError(e)) break
+                        }
+                    }
+
+                    downloadsDir.listFiles { _, name ->
+                        name.startsWith(videoId) && (name.contains(".download") || name.endsWith(".part") || name.endsWith(".ytdl"))
+                    }?.forEach { it.delete() }
+
+                    val err = lastError ?: IllegalStateException("Download file not found on disk")
+                    Result.Failure(err, err.message ?: "Failed to download audio file")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.e(TAG, "Unexpected error in downloadAudio for $videoId", e)
+                    Result.Failure(e, e.message ?: "Download failed")
+                }
+            }
+        } catch (e: CancellationException) {
+            if (tempFile.exists()) tempFile.delete()
+            throw e
+        } finally {
+            activeDirectDownloads.remove(videoId, cancelToken)
         }
     }
 
-    /**
-     * Cancels an ongoing download process and cleans up any temp download files.
-     */
     fun cancelDownload(videoId: String) {
         try {
+            activeDirectDownloads.remove(videoId)?.cancel()
             YoutubeDL.getInstance().destroyProcessById("dl_$videoId")
             val downloadsDir = File(appContext.filesDir, "downloads")
             if (downloadsDir.exists()) {
@@ -1127,86 +1179,6 @@ class YtDlpManager private constructor(private val appContext: Context) {
         } catch (e: Throwable) {
             Log.w(TAG, "Failed to cancel download for $videoId", e)
         }
-    }
-
-    private fun detectAudioExtension(contentType: String?, url: String): String {
-        val ct = contentType?.lowercase() ?: ""
-        val u = url.lowercase()
-        return when {
-            ct.contains("webm") || u.contains("mime=audio%2fwebm") || u.contains("mime=audio/webm") -> "webm"
-            ct.contains("mp4") || ct.contains("m4a") || u.contains("mime=audio%2fmp4") || u.contains("mime=audio/mp4") -> "m4a"
-            ct.contains("opus") -> "opus"
-            ct.contains("ogg") -> "ogg"
-            ct.contains("mp3") || ct.contains("mpeg") -> "mp3"
-            else -> "webm"
-        }
-    }
-
-    private fun downloadStreamToFile(
-        streamUrl: String,
-        destFile: File,
-        onProgress: (Float) -> Unit
-    ): String? {
-        var currentUrl = streamUrl
-        var redirectCount = 0
-        while (redirectCount < 5) {
-            var connection: java.net.HttpURLConnection? = null
-            try {
-                connection = (java.net.URL(currentUrl).openConnection() as java.net.HttpURLConnection).apply {
-                    instanceFollowRedirects = true
-                    setRequestProperty(
-                        "User-Agent",
-                        "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
-                    )
-                    connectTimeout = 15_000
-                    readTimeout = 30_000
-                }
-
-                val code = connection.responseCode
-                if (code == java.net.HttpURLConnection.HTTP_MOVED_PERM ||
-                    code == java.net.HttpURLConnection.HTTP_MOVED_TEMP ||
-                    code == 307 || code == 308
-                ) {
-                    val loc = connection.getHeaderField("Location")
-                    if (!loc.isNullOrBlank()) {
-                        currentUrl = loc
-                        redirectCount++
-                        continue
-                    }
-                }
-
-                if (code !in 200..299) {
-                    connection.errorStream?.close()
-                    throw java.io.IOException("HTTP $code from stream server")
-                }
-
-                val contentType = connection.contentType
-                val detectedExt = detectAudioExtension(contentType, currentUrl)
-                val totalBytes = connection.contentLengthLong
-                connection.inputStream.use { input ->
-                    destFile.outputStream().use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        var bytesRead = 0L
-                        var read: Int
-                        var lastUpdate = 0L
-                        while (input.read(buffer).also { read = it } != -1) {
-                            output.write(buffer, 0, read)
-                            bytesRead += read
-                            val now = System.currentTimeMillis()
-                            if (totalBytes > 0 && now - lastUpdate > 100) {
-                                lastUpdate = now
-                                onProgress((bytesRead.toFloat() / totalBytes.toFloat()).coerceIn(0f, 0.99f))
-                            }
-                        }
-                        output.flush()
-                    }
-                }
-                return if (destFile.exists() && destFile.length() > 0) detectedExt else null
-            } finally {
-                connection?.disconnect()
-            }
-        }
-        return null
     }
 
     /**
